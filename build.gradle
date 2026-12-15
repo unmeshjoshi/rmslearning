@@ -1,0 +1,46 @@
+plugins {
+    id 'java'
+}
+
+group = 'io.rmslearning'
+version = '0.1.0-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+    maven { url = 'https://repo.clojars.org' }
+}
+
+dependencies {
+    implementation "io.github.unmeshjoshi:tickloom:${tickloomVersion}"
+    implementation 'io.litesystems:kafkalite'
+    implementation 'io.litesystems:kafkalite-kraft'
+
+    testImplementation "io.github.unmeshjoshi:tickloom-testkit:${tickloomVersion}"
+    testImplementation platform("org.junit:junit-bom:${junitVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
+    implementation 'org.slf4j:slf4j-api:2.0.16'
+    implementation 'com.fasterxml.jackson.datatype:jackson-datatype-jdk8:2.17.0'
+    implementation 'com.fasterxml.jackson.module:jackson-module-parameter-names:2.17.0'
+}
+
+compileJava { options.compilerArgs << '-parameters' }
+compileTestJava { options.compilerArgs << '-parameters' }
+
+test {
+    useJUnitPlatform()
+    outputs.upToDateWhen { false }
+    testLogging {
+        showStandardStreams = true
+        events 'passed', 'failed', 'skipped'
+        exceptionFormat = 'full'
+    }
+}
