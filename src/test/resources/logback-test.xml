@@ -1,0 +1,21 @@
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} %-5level %logger{24} -- %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- Keep Embedded Kafka / Spring / ZooKeeper internals quiet so the domain story shines -->
+    <logger name="org.apache.kafka" level="WARN"/>
+    <logger name="kafka" level="WARN"/>
+    <logger name="state.change.logger" level="WARN"/>
+    <logger name="org.springframework" level="WARN"/>
+    <logger name="org.apache.zookeeper" level="WARN"/>
+
+    <!-- Show our domain simulation events clearly -->
+    <logger name="rmslearning" level="INFO"/>
+
+    <root level="WARN">
+        <appender-ref ref="STDOUT"/>
+    </root>
+</configuration>

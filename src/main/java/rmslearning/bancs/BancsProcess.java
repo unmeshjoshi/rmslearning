@@ -8,10 +8,12 @@ import com.tickloom.fs.FileSystem;
 import com.tickloom.future.TickCompletableFuture;
 import com.tickloom.messaging.Message;
 import com.tickloom.messaging.MessageType;
-import kafkalite.api.ProduceRequest;
-import kafkalite.api.ProduceResponse;
-import kafkalite.common.TopicAndPartition;
-import kafkalite.server.BrokerServer;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import rmslearning.bancsprotocol.BancsProtocol;
@@ -19,20 +21,20 @@ import rmslearning.bancsprotocol.BancsProtocol.*;
 import rmslearning.sftp.SftpFileChannel;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Properties;
 
 /**
- * Simulated TCS BaNCS (MCXCCL Clearing) Process on Tickloom.
+ * Simulated Clearing House (TCS BaNCS) Process on Tickloom.
  *
  * <p>Supports all real production clearing transport modes:
  * <ul>
  *   <li><b>SFTP ({@link FileSystem}):</b> Atomic {@code *.tmp -> rename -> syncDirectory} drops for
- *       real MCX {@code .spn} RPF XML files and SOD Master CSVs.</li>
- *   <li><b>Kafka ({@code kafkalite-kraft}):</b> {@link ProduceRequest} to {@code bancs.collateral}
- *       for real-time intraday RTGS cash/pledge top-ups.</li>
- *   <li><b>Direct MessageBus:</b> Lightweight direct RPCs for simpler unit tests.</li>
+ *       real SPAN {@code .spn} RPF XML files and SOD Master CSVs.</li>
+ *   <li><b>Apache Kafka ({@link KafkaProducer}):</b> Real Kafka topic streaming ({@code bancs.collateral})
+ *       for intraday RTGS cash/pledge top-ups.</li>
+ *   <li><b>Direct MessageBus:</b> Lightweight direct RPCs for fast unit tests.</li>
  * </ul>
  */
 public class BancsProcess extends Process {
@@ -40,9 +42,9 @@ public class BancsProcess extends Process {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final ProcessId rmsProcessId;
-    private final FileSystem sftpFs; // nullable when SFTP is not used in a test
+    private final FileSystem sftpFs;
+    private KafkaProducer<String, byte[]> kafkaProducer;
     private long nextBancsSeq = 1;
-    private long lastKafkaProducedOffset = -1;
 
     public BancsProcess(ProcessParams params, ProcessId rmsProcessId) {
         this(params, rmsProcessId, null);
@@ -56,14 +58,12 @@ public class BancsProcess extends Process {
 
     @Override
     protected Map<MessageType, Handler> initialiseHandlers() {
-        Map<MessageType, Handler> handlers = new HashMap<>();
-        handlers.put(BrokerServer.PRODUCE_RESPONSE, this::handleProduceResponse);
-        return handlers;
+        return new HashMap<>();
     }
 
     // ==================== SFTP (Tickloom FileSystem) ====================
 
-    /** Atomically uploads an MCX {@code .spn} RPF XML file or SOD CSV onto the shared SFTP drop directory. */
+    /** Atomically uploads a SPAN {@code .spn} RPF XML file or SOD CSV onto the shared SFTP drop directory. */
     public TickCompletableFuture<Void> uploadSftpFile(String fileName, byte[] content) {
         if (sftpFs == null) {
             throw new IllegalStateException("BancsProcess was not configured with an SFTP FileSystem");
@@ -72,45 +72,48 @@ public class BancsProcess extends Process {
         return SftpFileChannel.uploadAtomic(sftpFs, fileName, content);
     }
 
-    // ==================== KAFKA (kafkalite-kraft) ====================
+    // ==================== APACHE KAFKA PRODUCER ====================
 
-    /** Produces a real-time CollateralUpdate JSON record onto a kafkalite-kraft topic partition. */
-    public void produceCollateralToKafka(ProcessId kafkaBrokerId, TopicAndPartition tp,
-                                         String clientId, long cashDeltaRs,
+    public void connectKafkaProducer(String bootstrapServers) {
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+        props.put(ProducerConfig.ACKS_CONFIG, "all");
+        this.kafkaProducer = new KafkaProducer<>(props);
+        logger.info("[BaNCS] Connected KafkaProducer to {}", bootstrapServers);
+    }
+
+    /** Produces a real-time CollateralUpdate JSON record onto an Apache Kafka topic. */
+    public long produceCollateralToKafka(String topic, String clientId, long cashDeltaRs,
                                          long nonCashAfterHaircutDeltaRs, String reason) {
+        if (kafkaProducer == null) {
+            throw new IllegalStateException("KafkaProducer not connected; call connectKafkaProducer() first");
+        }
         CollateralUpdate upd = new CollateralUpdate(
                 nextBancsSeq++, clientId, cashDeltaRs, nonCashAfterHaircutDeltaRs, reason);
         try {
-            byte[] key = clientId.getBytes(StandardCharsets.UTF_8);
             byte[] value = JSON.writeValueAsBytes(upd);
-            ProduceRequest req = new ProduceRequest(tp, new kafkalite.api.Message(key, value));
-            String corrId = idGen.generateCorrelationId("kafka-prod-" + upd.bancsSeqNum());
-            Message msg = createMessage(kafkaBrokerId, corrId, req, BrokerServer.PRODUCE);
-            messageBus.sendMessage(msg);
-            logger.info("[BaNCS] Produced CollateralUpdate seq={} to Kafka {} (broker={}): client={} cash+={}",
-                    upd.bancsSeqNum(), tp, kafkaBrokerId.name(), clientId, cashDeltaRs);
-        } catch (IOException e) {
-            logger.error("[BaNCS] Failed to produce CollateralUpdate to Kafka", e);
+            RecordMetadata meta = kafkaProducer.send(new ProducerRecord<>(topic, clientId, value)).get();
+            logger.info("[BaNCS] Produced CollateralUpdate seq={} to Kafka {}[{}]@offset={}: client={} cash+={}",
+                    upd.bancsSeqNum(), meta.topic(), meta.partition(), meta.offset(), clientId, cashDeltaRs);
+            return meta.offset();
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to produce CollateralUpdate to Kafka", e);
         }
     }
 
-    private void handleProduceResponse(Message message) {
-        ProduceResponse resp = deserializePayload(message.payload(), ProduceResponse.class);
-        lastKafkaProducedOffset = resp.offset();
-        logger.info("[BaNCS] Kafka ProduceResponse ACK: tp={} offset={}",
-                resp.topicAndPartition(), resp.offset());
-    }
-
-    public long lastKafkaProducedOffset() {
-        return lastKafkaProducedOffset;
+    public void closeKafka() {
+        if (kafkaProducer != null) {
+            kafkaProducer.close();
+            kafkaProducer = null;
+        }
     }
 
     // ==================== DIRECT MESSAGEBUS (Lightweight Mode) ====================
 
     public void registerHierarchy(String clientId, String tmId, String cmId) {
-        MemberHierarchy msg = new MemberHierarchy(clientId, tmId, cmId);
-        sendToRms(BancsProtocol.MEMBER_HIERARCHY, msg, "hier-" + clientId);
-        logger.info("[BaNCS] Sent MemberHierarchy: {} -> {} -> {}", clientId, tmId, cmId);
+        sendToRms(BancsProtocol.MEMBER_HIERARCHY, new MemberHierarchy(clientId, tmId, cmId), "hier-" + clientId);
     }
 
     public void publishRiskParameters(int rpfVersion, int securityId, long psrPerLot,
@@ -118,30 +121,24 @@ public class BancsProcess extends Process {
         RiskParameterUpdate rpf = new RiskParameterUpdate(
                 rpfVersion, securityId, psrPerLot, elmBps, addlBps, tenderBps, inTender);
         sendToRms(BancsProtocol.RISK_PARAMETER_UPDATE, rpf, "rpf-v" + rpfVersion + "-" + securityId);
-        logger.info("[BaNCS] Published RPF v{}: securityId={} PSR={} ELM={}bps tender={}",
-                rpfVersion, securityId, psrPerLot, elmBps, inTender);
     }
 
     public void publishSodPosition(String clientId, int securityId, int bfNetQty, long prevSettlementPx) {
-        SodPosition pos = new SodPosition(clientId, securityId, bfNetQty, prevSettlementPx);
-        sendToRms(BancsProtocol.SOD_POSITION, pos, "sod-" + clientId + "-" + securityId);
-        logger.info("[BaNCS] Sent SOD BF Position: client={} sec={} qty={} prevSettle={}",
-                clientId, securityId, bfNetQty, prevSettlementPx);
+        sendToRms(BancsProtocol.SOD_POSITION,
+                new SodPosition(clientId, securityId, bfNetQty, prevSettlementPx),
+                "sod-" + clientId + "-" + securityId);
     }
 
     public void postCollateral(String clientId, long cashDeltaRs, long nonCashAfterHaircutDeltaRs, String reason) {
         CollateralUpdate upd = new CollateralUpdate(
                 nextBancsSeq++, clientId, cashDeltaRs, nonCashAfterHaircutDeltaRs, reason);
         sendToRms(BancsProtocol.COLLATERAL_UPDATE, upd, "coll-" + upd.bancsSeqNum());
-        logger.info("[BaNCS] Posted Collateral seq={}: client={} cash+={} nonCash+={} ({})",
-                upd.bancsSeqNum(), clientId, cashDeltaRs, nonCashAfterHaircutDeltaRs, reason);
     }
 
     private void sendToRms(MessageType type, Object payload, String corrPrefix) {
         try {
             String corrId = idGen.generateCorrelationId(corrPrefix);
-            Message msg = createMessage(rmsProcessId, corrId, payload, type);
-            messageBus.sendMessage(msg);
+            messageBus.sendMessage(createMessage(rmsProcessId, corrId, payload, type));
         } catch (IOException e) {
             logger.error("[BaNCS] Failed to send {} to RMS", type, e);
         }

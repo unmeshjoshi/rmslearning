@@ -13,7 +13,7 @@ import static rmslearning.McxTradingEnvironment.*;
 /**
  * Full MCX / MCXCCL End-to-End Trading Day in ONE deterministic Tickloom Cluster.
  *
- * <h2>Topology (7 Processes + Simulated SFTP FileSystem, Zero Background Threads)</h2>
+ * <h2>Topology (3 Tickloom Processes + Embedded Apache Kafka KRaft + Simulated SFTP)</h2>
  * <pre>
  *   ┌─────────────────────────┐          T7 Release 15.0 (FIX 5.0 SP2 / ETI)          ┌──────────────────────┐
  *   │   t7-exchange (T7)      │ ── SecurityDefinition (35=d) [RDI] ─────────────────► │                      │
@@ -26,17 +26,17 @@ import static rmslearning.McxTradingEnvironment.*;
  *   │  bancs-clearing (BaNCS) │ ── *.tmp -> sync -> rename -> syncDirectory ────────► │  on live trade path) │
  *   │                         │    (MCX_SOD_HIERARCHY.csv + real MCXRPF .spn XML)     │                      │
  *   │                         │                                                        │                      │
- *   │                         │          KRaft Kafka (ds-patterns-workshop)            │                      │
- *   │                         │ ── Produce ──► [controller-1..3 + broker-1] ◄── Fetch─┘                      │
- *   └─────────────────────────┘                topic: bancs.collateral (HW)
+ *   │                         │          Embedded Apache Kafka (KRaft)                 │                      │
+ *   │                         │ ── KafkaProducer ──► [bancs.collateral] ◄── Consumer ─┘                      │
+ *   └─────────────────────────┘                       (spring-kafka-test)
  * </pre>
  *
  * <h2>End-to-End Communication Sequence Verified by This Test</h2>
  * <ol>
- *   <li><b>KRaft Kafka Bootstrap (Zero ZooKeeper):</b>
- *       3-node {@code ControllerServer} Raft quorum elects a controller leader; {@code broker-1}
- *       registers via {@code KRAFT_REGISTER_BROKER_REQUEST}, pulls metadata, and becomes partition
- *       leader for topic {@code bancs.collateral} (partition 0).</li>
+ *   <li><b>Embedded Apache Kafka (KRaft) Bootstrap (Zero ZooKeeper):</b>
+ *       {@link org.springframework.kafka.test.EmbeddedKafkaKraftBroker} starts a real Apache Kafka 3.8
+ *       KRaft broker with topic {@code bancs.collateral}. {@code bancs-clearing} connects a real
+ *       {@code KafkaProducer} and {@code mcxccl-rms} assigns a non-blocking {@code KafkaConsumer}.</li>
  *   <li><b>T7 → RMS Contract Master (RDI, FIX {@code 35=d}):</b>
  *       T7 lists {@code GOLD_FEB27_FUT} (id=101, expiry 2027-02-05, 1 kg = 100 × 10g) and
  *       {@code GOLD_DEC26_98500_CE} (id=102, Call strike ₹98,500 on underlying 101) and broadcasts

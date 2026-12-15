@@ -7,11 +7,13 @@ import com.tickloom.ProcessParams;
 import com.tickloom.fs.FileSystem;
 import com.tickloom.messaging.Message;
 import com.tickloom.messaging.MessageType;
-import kafkalite.api.FetchIsolation;
-import kafkalite.api.FetchRequest;
-import kafkalite.api.FetchResponse;
-import kafkalite.common.TopicAndPartition;
-import kafkalite.server.BrokerServer;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import rmslearning.bancsprotocol.BancsProtocol;
@@ -24,19 +26,19 @@ import rmslearning.t7protocol.T7Release15Protocol.*;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.*;
 
 /**
  * Clearing Corporation Risk Management System (RMS) actor on Tickloom.
  *
- * <p>Focuses solely on ingesting upstream truth (T7 feeds, SFTP drops, Kafka collateral)
+ * <p>Focuses solely on ingesting upstream truth (T7 feeds, SFTP drops, Apache Kafka collateral)
  * and pushing fenced enforcement commands back to T7. All margin & threshold math is
  * delegated to {@link PortfolioRiskCalculator}.
  */
 public class RmsProcess extends Process {
     private static final Logger logger = LoggerFactory.getLogger(RmsProcess.class);
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final long KAFKA_INITIAL_OFFSET = 1L;
 
     private final ProcessId t7ProcessId;
     private final long fencingToken;
@@ -47,11 +49,8 @@ public class RmsProcess extends Process {
     private final Set<String> inFlightSftpFiles = new HashSet<>();
     private boolean sftpListInFlight = false;
 
-    // Kafka consumer state (kafkalite-kraft)
-    private ProcessId kafkaBrokerId;
-    private TopicAndPartition collateralTopic;
-    private long nextKafkaOffset = KAFKA_INITIAL_OFFSET;
-    private boolean kafkaFetchInFlight = false;
+    // Real Apache Kafka consumer (non-blocking poll(Duration.ZERO) inside onTick)
+    private KafkaConsumer<String, byte[]> kafkaConsumer;
 
     // Internal in-memory state (live trade/tick path never performs file I/O)
     private final Map<Integer, SecurityDefinition> catalog = new LinkedHashMap<>();
@@ -82,11 +81,24 @@ public class RmsProcess extends Process {
         this.sftpFs = sftpFs;
     }
 
-    public void subscribeKafkaCollateral(ProcessId brokerId, TopicAndPartition topicPartition) {
-        this.kafkaBrokerId = brokerId;
-        this.collateralTopic = topicPartition;
-        this.nextKafkaOffset = KAFKA_INITIAL_OFFSET;
-        logger.info("[RMS] Subscribed to Kafka topic {} on broker {}", topicPartition, brokerId.name());
+    /** Connects a real KafkaConsumer to partition 0 (manual assign avoids group-rebalance delay). */
+    public void subscribeKafkaCollateral(String bootstrapServers, String topic) {
+        Properties props = new Properties();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+        this.kafkaConsumer = new KafkaConsumer<>(props);
+        this.kafkaConsumer.assign(List.of(new TopicPartition(topic, 0)));
+        logger.info("[RMS] Assigned KafkaConsumer to {}[0] on {}", topic, bootstrapServers);
+    }
+
+    public void closeKafka() {
+        if (kafkaConsumer != null) {
+            kafkaConsumer.close();
+            kafkaConsumer = null;
+        }
     }
 
     @Override
@@ -100,7 +112,6 @@ public class RmsProcess extends Process {
         handlers.put(BancsProtocol.RISK_PARAMETER_UPDATE, this::handleRiskParameterUpdate);
         handlers.put(BancsProtocol.SOD_POSITION, this::handleSodPosition);
         handlers.put(BancsProtocol.COLLATERAL_UPDATE, this::handleCollateralUpdate);
-        handlers.put(BrokerServer.FETCH_RESPONSE, this::handleKafkaFetchResponse);
         return handlers;
     }
 
@@ -172,32 +183,16 @@ public class RmsProcess extends Process {
         return count;
     }
 
-    // ==================== KAFKA INGESTION ====================
+    // ==================== APACHE KAFKA NON-BLOCKING POLL ====================
 
     private void pollKafkaIfSubscribed() {
-        if (kafkaBrokerId == null || collateralTopic == null || kafkaFetchInFlight) return;
-        kafkaFetchInFlight = true;
-        try {
-            FetchRequest req = new FetchRequest(collateralTopic, nextKafkaOffset, -1, FetchIsolation.HIGH_WATERMARK);
-            String corrId = idGen.generateCorrelationId("kafka-fetch-" + nextKafkaOffset);
-            messageBus.sendMessage(createMessage(kafkaBrokerId, corrId, req, BrokerServer.FETCH));
-        } catch (IOException e) {
-            kafkaFetchInFlight = false;
-            logger.error("[RMS] Failed to send Kafka FetchRequest", e);
-        }
-    }
-
-    private void handleKafkaFetchResponse(Message message) {
-        kafkaFetchInFlight = false;
-        FetchResponse resp = deserializePayload(message.payload(), FetchResponse.class);
-        if (resp.messages() == null || resp.messages().isEmpty()) return;
-
-        for (kafkalite.api.Message record : resp.messages()) {
-            nextKafkaOffset++;
+        if (kafkaConsumer == null) return;
+        ConsumerRecords<String, byte[]> records = kafkaConsumer.poll(Duration.ZERO);
+        for (ConsumerRecord<String, byte[]> record : records) {
             try {
-                applyCollateralUpdate(JSON.readValue(record.getValue(), CollateralUpdate.class));
+                applyCollateralUpdate(JSON.readValue(record.value(), CollateralUpdate.class));
             } catch (IOException e) {
-                logger.error("[RMS] Failed to decode Kafka CollateralUpdate record", e);
+                logger.error("[RMS] Failed to decode Kafka CollateralUpdate at offset={}", record.offset(), e);
             }
         }
     }

@@ -24,7 +24,7 @@ Reference: https://www.eurex.com/ex-en/support/initiatives/t7release15-0
 
 ### 2. TCS BaNCS Clearing (`rmslearning.bancs.BancsProcess`)
 - **Bulk SOD Masters & 6×/day RPF:** Uploaded atomically over Tickloom's `SimulatedFileSystem` (`SftpFileChannel.uploadAtomic`). `McxSpanRpfParser` parses real MCX `.spn` XML (see `src/test/resources/MCXRPF-20261214-GOLD-sample.spn`) once into `RmsProcess`'s internal 16-scenario state.
-- **Intraday Real-Time Collateral:** Produced onto a real **KRaft Kafka** cluster (`kafkalite-kraft` included via Gradle composite build from `../ds-patterns-workshop`) on topic `bancs.collateral`.
+- **Intraday Real-Time Collateral:** Produced via real `KafkaProducer` onto an **Embedded Apache Kafka (KRaft)** broker (`spring-kafka-test`) on topic `bancs.collateral` and polled non-blockingly (`poll(Duration.ZERO)`) inside `RmsProcess.onTick()`.
 - **Full Master Data Reference:** See [`docs/SOD-AND-INTRADAY-MASTERS.md`](docs/SOD-AND-INTRADAY-MASTERS.md) for all 8 SOD BaNCS masters, 4 intraday BaNCS streams, and the T7 vs. BaNCS ownership boundary.
 
 ## Test Suites
@@ -32,7 +32,7 @@ Reference: https://www.eurex.com/ex-en/support/initiatives/t7release15-0
 - **`T7RmsEndToEndTest`** — Focused 3-process tests for T7 local RRM enforcement, EMDI price-crash MTM escalation, and SEBI 50:50 Cash:Non-Cash collateral capping.
 
 ## Run Tests
-Requires [`ds-patterns-workshop`](https://github.com/unmeshjoshi/ds-patterns-workshop) cloned as a sibling directory (`../ds-patterns-workshop`) and `tickloom` (`0.1.0-beta.4`) available in `mavenLocal()`.
+100% standalone — requires only `tickloom` (`0.1.0-beta.4`) in `mavenLocal()`.
 
 ```bash
 ./gradlew test

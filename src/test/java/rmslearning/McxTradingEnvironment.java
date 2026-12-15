@@ -4,12 +4,7 @@ import com.tickloom.ProcessId;
 import com.tickloom.fs.SimulatedFileSystem;
 import com.tickloom.future.TickCompletableFuture;
 import com.tickloom.testkit.Cluster;
-import kafkalite.common.Config;
-import kafkalite.common.TopicAndPartition;
-import kafkalitekraft.client.KRaftAdminClient;
-import kafkalitekraft.controller.ControllerServer;
-import kafkalitekraft.controller.messages.CreateTopicResponse;
-import kafkalitekraft.server.KRaftBrokerServer;
+import org.springframework.kafka.test.EmbeddedKafkaKraftBroker;
 import rmslearning.bancs.BancsProcess;
 import rmslearning.rms.RmsProcess;
 import rmslearning.t7.T7ExchangeProcess;
@@ -19,16 +14,17 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Self-contained deterministic test harness encapsulating the full 7-process MCX topology:
- * 3-node KRaft Kafka controller quorum + KRaft broker + SimulatedFileSystem SFTP + T7 + BaNCS + RMS.
- *
- * <p>Keeps infrastructure wiring out of test methods so tests read like a clean trading-day specification.
+ * Standalone test harness encapsulating:
+ * <ul>
+ *   <li>Real <b>Embedded Apache Kafka (KRaft)</b> broker ({@link EmbeddedKafkaKraftBroker}) on topic {@code bancs.collateral}.</li>
+ *   <li><b>Simulated SFTP FileSystem</b> (Tickloom {@link SimulatedFileSystem}) for atomic {@code .spn} RPF &amp; SOD CSV drops.</li>
+ *   <li><b>3 Tickloom Processes:</b> {@code t7-exchange}, {@code bancs-clearing}, and {@code mcxccl-rms}.</li>
+ * </ul>
  */
 final class McxTradingEnvironment implements AutoCloseable {
 
@@ -37,84 +33,44 @@ final class McxTradingEnvironment implements AutoCloseable {
     static final long GOLD_FUT_PRICE = 127_688L;
     static final long GOLD_CALL_PREMIUM = 29_078L;
 
-    private static final ProcessId CTRL_1 = ProcessId.of("controller-1");
-    private static final ProcessId CTRL_2 = ProcessId.of("controller-2");
-    private static final ProcessId CTRL_3 = ProcessId.of("controller-3");
-    private static final ProcessId BROKER_1 = ProcessId.of("broker-1");
     private static final ProcessId T7_ID = ProcessId.of("t7-exchange");
     private static final ProcessId BANCS_ID = ProcessId.of("bancs-clearing");
     private static final ProcessId RMS_ID = ProcessId.of("mcxccl-rms");
-
-    private static final List<ProcessId> CONTROLLERS = List.of(CTRL_1, CTRL_2, CTRL_3);
-    private static final List<ProcessId> ALL_NODES = List.of(
-            CTRL_1, CTRL_2, CTRL_3, BROKER_1, T7_ID, BANCS_ID, RMS_ID);
-    private static final TopicAndPartition COLLATERAL_TOPIC = new TopicAndPartition("bancs.collateral", 0);
+    private static final String COLLATERAL_TOPIC = "bancs.collateral";
     private static final int MAX_WAIT_TICKS = 500;
 
+    private final EmbeddedKafkaKraftBroker embeddedKafka;
     private final SimulatedFileSystem sftpFs = new SimulatedFileSystem();
     private final Cluster cluster;
     private final T7ExchangeProcess t7;
     private final BancsProcess bancs;
     private final RmsProcess rms;
 
-    private McxTradingEnvironment(Path tempDir) throws Exception {
+    private McxTradingEnvironment() throws Exception {
+        this.embeddedKafka = new EmbeddedKafkaKraftBroker(1, 1, COLLATERAL_TOPIC);
+        this.embeddedKafka.afterPropertiesSet();
+        String bootstrapServers = embeddedKafka.getBrokersAsString();
+
         this.cluster = new Cluster()
-                .withProcessIds(ALL_NODES)
+                .withProcessIds(List.of(T7_ID, BANCS_ID, RMS_ID))
                 .useSimulatedNetwork()
-                .build((peerIds, params) -> createProcess(peerIds, params, tempDir))
+                .build((peerIds, params) -> {
+                    if (params.id().equals(T7_ID)) return new T7ExchangeProcess(params, RMS_ID);
+                    if (params.id().equals(BANCS_ID)) return new BancsProcess(params, RMS_ID, sftpFs);
+                    return new RmsProcess(params, T7_ID, 1L, sftpFs);
+                })
                 .start();
 
         this.t7 = cluster.getNode(T7_ID);
         this.bancs = cluster.getNode(BANCS_ID);
         this.rms = cluster.getNode(RMS_ID);
 
-        bootstrapKraftKafkaAndCollateralTopic();
+        this.bancs.connectKafkaProducer(bootstrapServers);
+        this.rms.subscribeKafkaCollateral(bootstrapServers, COLLATERAL_TOPIC);
     }
 
-    static McxTradingEnvironment start(Path tempDir) throws Exception {
-        return new McxTradingEnvironment(tempDir);
-    }
-
-    private com.tickloom.Process createProcess(
-            List<ProcessId> peerIds, com.tickloom.ProcessParams params, Path tempDir) {
-        if (CONTROLLERS.contains(params.id())) {
-            return new ControllerServer(peerIds, CONTROLLERS, params, tempDir.resolve(params.id().name()), 20, 40);
-        }
-        if (params.id().equals(BROKER_1)) {
-            Config cfg = new Config(1, "localhost", 9091, "", List.of(tempDir.resolve("broker-1").toString()));
-            return new KRaftBrokerServer(peerIds, CONTROLLERS, params, cfg);
-        }
-        if (params.id().equals(T7_ID)) {
-            return new T7ExchangeProcess(params, RMS_ID);
-        }
-        if (params.id().equals(BANCS_ID)) {
-            return new BancsProcess(params, RMS_ID, sftpFs);
-        }
-        return new RmsProcess(params, T7_ID, 1L, sftpFs);
-    }
-
-    private void bootstrapKraftKafkaAndCollateralTopic() throws Exception {
-        cluster.tickUntil(cluster::areAllNodesInitialized);
-
-        KRaftBrokerServer broker = cluster.getNode(BROKER_1);
-        cluster.tickUntil(() -> findControllerLeader() != null && broker.aliveBrokerIds().equals(Set.of(1)));
-
-        KRaftAdminClient admin = cluster.newClient(ProcessId.of("kafka-admin"), KRaftAdminClient::new);
-        cluster.tickUntil(cluster::areAllNodesInitialized);
-        CreateTopicResponse created = cluster.tickUntilComplete(
-                admin.createTopic(findControllerLeader().id, COLLATERAL_TOPIC.topic(), 1, 1));
-        assertTrue(created.success(), "CreateTopic failed: " + created.error());
-
-        cluster.tickUntil(() -> broker.getLeaderFor(COLLATERAL_TOPIC) == 1);
-        rms.subscribeKafkaCollateral(BROKER_1, COLLATERAL_TOPIC);
-    }
-
-    private ControllerServer findControllerLeader() {
-        return CONTROLLERS.stream()
-                .map(id -> cluster.<ControllerServer>getNode(id))
-                .filter(ControllerServer::isLeader)
-                .findFirst()
-                .orElse(null);
+    static McxTradingEnvironment start(Path ignoredTempDir) throws Exception {
+        return new McxTradingEnvironment();
     }
 
     // ==================== DOMAIN-INTENTION TEST ACTIONS ====================
@@ -143,8 +99,8 @@ final class McxTradingEnvironment implements AutoCloseable {
 
     void depositCashViaKafka(String clientId, long amountRs, String reason) {
         long expectedCollateral = rms.effectiveCollateralOf(clientId) + amountRs;
-        bancs.produceCollateralToKafka(BROKER_1, COLLATERAL_TOPIC, clientId, amountRs, 0L, reason);
-        await(() -> rms.effectiveCollateralOf(clientId) == expectedCollateral);
+        bancs.produceCollateralToKafka(COLLATERAL_TOPIC, clientId, amountRs, 0L, reason);
+        awaitWithSmallSleep(() -> rms.effectiveCollateralOf(clientId) == expectedCollateral);
     }
 
     boolean matchTradeOnT7(String buyer, String seller, int securityId, int qty, long price) {
@@ -167,6 +123,18 @@ final class McxTradingEnvironment implements AutoCloseable {
         assertTrue(condition.getAsBoolean(), "Condition did not become true within " + MAX_WAIT_TICKS + " ticks");
     }
 
+    /** Real localhost Kafka socket delivery takes a few ms; brief yield between ticks avoids spinning CPU. */
+    private void awaitWithSmallSleep(BooleanSupplier condition) {
+        for (int i = 0; i < MAX_WAIT_TICKS && !condition.getAsBoolean(); i++) {
+            sftpFs.tick();
+            cluster.tick();
+            if (!condition.getAsBoolean()) {
+                try { Thread.sleep(10); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            }
+        }
+        assertTrue(condition.getAsBoolean(), "Kafka condition did not become true within timeout");
+    }
+
     T7ExchangeProcess t7() { return t7; }
     RmsProcess rms() { return rms; }
 
@@ -179,6 +147,9 @@ final class McxTradingEnvironment implements AutoCloseable {
 
     @Override
     public void close() {
+        rms.closeKafka();
+        bancs.closeKafka();
         cluster.close();
+        embeddedKafka.destroy();
     }
 }
